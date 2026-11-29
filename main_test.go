@@ -432,6 +432,51 @@ func TestAtomicWriteFileOverwrites(t *testing.T) {
 	}
 }
 
+func TestAdminEntriesPaginationFiltersAndDelete(t *testing.T) {
+	app := authMiddleware(newTestApp(t))
+	cookie := loginCookie(t, app)
+	for _, item := range []struct {
+		name    string
+		content string
+		ts      int64
+	}{
+		{"old.txt", "needle old", 100},
+		{"new.txt", "needle newest", 200},
+		{"other.txt", "different content", 150},
+	} {
+		if err := os.WriteFile(filepath.Join("data", "text", item.name), []byte(item.content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		writeMeta("text", item.name, fileMeta{Ts: item.ts, From: "test", Sender: "bot"})
+	}
+	res := doRequest(t, app, http.MethodGet, "/api/admin/entries?offset=0&limit=1&q=needle&start=101&end=300", nil, map[string]string{
+		"Cookie": cookie.Name + "=" + cookie.Value,
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("admin entries status = %d, body = %s", res.Code, res.Body.String())
+	}
+	var page struct {
+		Total   int     `json:"total"`
+		Records []Entry `json:"records"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || len(page.Records) != 1 || page.Records[0].ID != "text/new.txt" {
+		t.Fatalf("admin page = %+v", page)
+	}
+	del := doRequest(t, app, http.MethodPost, "/api/delete-batch", strings.NewReader(`["text/new.txt"]`), map[string]string{
+		"Cookie":       cookie.Name + "=" + cookie.Value,
+		"Content-Type": "application/json",
+	})
+	if del.Code != http.StatusOK {
+		t.Fatalf("batch delete status = %d, body = %s", del.Code, del.Body.String())
+	}
+	if _, err := os.Stat("data/text/new.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("selected entry still exists: %v", err)
+	}
+}
+
 func mustReadDir(t *testing.T, dir string) []os.DirEntry {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

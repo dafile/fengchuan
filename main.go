@@ -116,6 +116,49 @@ func removeStoredFile(id string) error {
 	return nil
 }
 
+var linksFileMu sync.Mutex
+
+func deleteLinkEntry(id string) error {
+	linksFileMu.Lock()
+	defer linksFileMu.Unlock()
+	linksFilePath := filepath.Join("data", "links.file")
+	data, err := os.ReadFile(linksFilePath)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	newLines := make([]string, 0, len(lines))
+	found := false
+	for _, line := range lines {
+		if !found && strings.TrimSpace(line) == strings.TrimSpace(id) {
+			found = true
+			continue
+		}
+		if strings.TrimSpace(line) != "" {
+			newLines = append(newLines, line)
+		}
+	}
+	if !found {
+		return os.ErrNotExist
+	}
+	output := strings.Join(newLines, "\n")
+	if output != "" {
+		output += "\n"
+	}
+	return atomicWriteFile(linksFilePath, []byte(output), 0644)
+}
+
+func deleteEntry(id string) error {
+	if encodedLink, ok := strings.CutPrefix(id, "link/"); ok {
+		link, err := url.PathUnescape(encodedLink)
+		if err != nil {
+			return err
+		}
+		return deleteLinkEntry(link)
+	}
+	return removeStoredFile(id)
+}
+
 func generateVideoThumbnail(videoPath, thumbnailPath string) error {
 	ffmpeg := findFFmpeg()
 	if ffmpeg == "" {
@@ -282,7 +325,7 @@ var expirationTracker *ExpirationTracker
 var expirationOptions = []string{"Never", "1 hour", "4 hours", "1 day", "Custom"}
 
 // appVersion and changelogPath are shown in the header; keep in sync with CHANGELOG.md
-const appVersion = "v1.15.3"
+const appVersion = "v1.15.4"
 const changelogPath = "CHANGELOG.md"
 
 func initExpirationTracker() *ExpirationTracker {
@@ -723,6 +766,39 @@ func collectEntries() []Entry {
 	return entries
 }
 
+func filterAdminEntries(entries []Entry, start, end int64, query, entryType string) []Entry {
+	query = strings.ToLower(strings.TrimSpace(query))
+	entryType = strings.TrimSpace(entryType)
+	filtered := make([]Entry, 0, len(entries))
+	for _, entry := range entries {
+		if start > 0 && entry.Ts < start {
+			continue
+		}
+		if end > 0 && entry.Ts > end {
+			continue
+		}
+		if entryType != "" && entry.Type != entryType {
+			continue
+		}
+		if query != "" {
+			haystack := strings.ToLower(strings.Join([]string{
+				entry.Content,
+				entry.Filename,
+				entry.Sender,
+				entry.From,
+			}, " "))
+			if !strings.Contains(haystack, query) {
+				continue
+			}
+		}
+		filtered = append(filtered, entry)
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return filtered[i].Ts > filtered[j].Ts
+	})
+	return filtered
+}
+
 func main() {
 	flag.Parse()
 	authPassword = strings.TrimSpace(*passwordFlag)
@@ -873,7 +949,7 @@ func registerRoutes(routes *http.ServeMux) {
 			return
 		}
 		for _, id := range ids {
-			if err := removeStoredFile(id); err != nil {
+			if err := deleteEntry(id); err != nil {
 				log.Printf("Rejected or failed batch delete for %q: %v", id, err)
 			}
 		}
@@ -1356,6 +1432,65 @@ func registerRoutes(routes *http.ServeMux) {
 		json.NewEncoder(w).Encode(entries)
 	})
 
+	routes.HandleFunc("/api/admin/entries", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		qs := r.URL.Query()
+		offset, _ := strconv.Atoi(qs.Get("offset"))
+		limit, _ := strconv.Atoi(qs.Get("limit"))
+		start, _ := strconv.ParseInt(qs.Get("start"), 10, 64)
+		end, _ := strconv.ParseInt(qs.Get("end"), 10, 64)
+		if offset < 0 {
+			offset = 0
+		}
+		if limit <= 0 || limit > 100 {
+			limit = 30
+		}
+		filtered := filterAdminEntries(collectEntries(), start, end, qs.Get("q"), qs.Get("type"))
+		total := len(filtered)
+		if offset > total {
+			offset = total
+		}
+		pageEnd := offset + limit
+		if pageEnd > total {
+			pageEnd = total
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"total":   total,
+			"offset":  offset,
+			"limit":   limit,
+			"records": filtered[offset:pageEnd],
+		})
+	})
+
+	routes.HandleFunc("/api/admin/delete-all", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		all := filterAdminEntries(collectEntries(), 0, 0, "", "")
+		deleted := 0
+		failed := 0
+		for _, entry := range all {
+			if err := deleteEntry(entry.ID); err != nil {
+				failed++
+				log.Printf("Failed to delete admin entry %q: %v", entry.ID, err)
+				continue
+			}
+			deleted++
+		}
+		notifyContentChange()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"deleted": deleted,
+			"failed":  failed,
+		})
+	})
+
 	routes.HandleFunc("/submit", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1788,7 +1923,7 @@ func registerRoutes(routes *http.ServeMux) {
 			return
 		}
 		// Handle file and snippet deletion
-		if err := removeStoredFile(id); err != nil {
+		if err := deleteEntry(id); err != nil {
 			log.Printf("Failed to delete %s: %v", id, err)
 			http.Error(w, "Failed to delete file", http.StatusBadRequest)
 			return
