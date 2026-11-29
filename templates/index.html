@@ -93,7 +93,16 @@
     body { position: fixed; inset: 0; }
     #app { position: absolute; top:0; left:0; right:0; bottom:0; display:flex; flex-direction:column; min-height:0; }
     #chat { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; }
-    #input-zone { flex:0 0 auto; }
+    #input-zone { flex:0 0 auto; position:relative; }
+    #scroll-bottom-btn {
+        transition: opacity 180ms ease, transform 180ms ease, visibility 180ms ease;
+    }
+    #scroll-bottom-btn.is-hidden {
+        opacity: 0;
+        visibility: hidden;
+        transform: translateY(8px);
+        pointer-events: none;
+    }
     #msg { min-height:40px; }
     .fname { word-break: break-all; }
     #input-zone { padding-bottom: calc(0.75rem + env(safe-area-inset-bottom)); }
@@ -152,9 +161,12 @@
         <button id="search-close" type="button" class="text-overlay1 hover:text-red text-xs flex-none">关闭</button>
     </div>
 
-    <main id="chat" class="px-4 py-4 flex flex-col gap-3 bg-crust"></main>
+    <main id="chat" tabindex="-1" class="px-4 py-4 flex flex-col gap-3 bg-crust"></main>
 
     <div id="input-zone" class="flex-none border-t border-surface0 bg-base px-3 py-3">
+        <button id="scroll-bottom-btn" type="button" class="is-hidden absolute right-4 -top-12 z-20 flex h-10 w-10 items-center justify-center rounded-full border border-surface1 bg-base text-mauve shadow-lg hover:bg-surface0 focus:outline-none focus:ring-2 focus:ring-mauve" title="回到最新消息" aria-label="回到最新消息" aria-hidden="true" tabindex="-1">
+            <i class="fas fa-arrow-down" aria-hidden="true"></i>
+        </button>
         <div id="file-preview" class="hidden mb-2 items-center justify-between bg-surface0 rounded-xl px-3 py-2 text-sm">
             <span id="file-name" class="truncate text-text"></span>
             <button id="file-cancel" type="button" class="text-overlay1 hover:text-red ml-2 flex-none">取消</button>
@@ -349,8 +361,20 @@
     var stickBottom = true;
     var renderingChat = false;
     function inBottomZone() { return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120; }
+    var scrollBottomBtn = document.getElementById('scroll-bottom-btn');
+    function updateScrollBottomButton() {
+        var canScroll = chat.scrollHeight > chat.clientHeight + 8;
+        var shouldShow = canScroll && !inBottomZone();
+        scrollBottomBtn.classList.toggle('is-hidden', !shouldShow);
+        scrollBottomBtn.setAttribute('aria-hidden', shouldShow ? 'false' : 'true');
+        scrollBottomBtn.tabIndex = shouldShow ? 0 : -1;
+        if (!shouldShow && document.activeElement === scrollBottomBtn) {
+            chat.focus({ preventScroll: true });
+        }
+    }
     chat.addEventListener('scroll', function () {
         if (!renderingChat) stickBottom = inBottomZone();
+        updateScrollBottomButton();
     });
     function captureChatAnchor() {
         var chatRect = chat.getBoundingClientRect();
@@ -405,6 +429,22 @@
             }, ms);
         });
     }
+    function jumpToChatBottom() {
+        stickBottom = true;
+        scrollBottomBtn.classList.add('is-hidden');
+        scrollBottomBtn.setAttribute('aria-hidden', 'true');
+        scrollBottomBtn.tabIndex = -1;
+        chat.focus({ preventScroll: true });
+        var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (typeof chat.scrollTo === 'function') {
+            chat.scrollTo({ top: chat.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' });
+        } else {
+            chat.scrollTop = chat.scrollHeight;
+        }
+        setTimeout(updateScrollBottomButton, 350);
+    }
+    scrollBottomBtn.addEventListener('click', jumpToChatBottom);
+    window.addEventListener('resize', updateScrollBottomButton);
 
     var IMG = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
     var VIDEO = /\.(mp4|m4v|webm|ogv|mov)$/i;
@@ -686,6 +726,7 @@
             }
             updateBatchUI();
             setTimeout(sbarUpdate, 60);
+            updateScrollBottomButton();
         }).catch(function (err) { console.error(err); });
     }
 

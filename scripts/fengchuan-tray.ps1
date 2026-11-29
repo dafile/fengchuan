@@ -42,7 +42,7 @@ New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 $stdoutLog = Join-Path $dataDir "service.log"
 $stderrLog = Join-Path $dataDir "service-error.log"
 
-$mutex = New-Object System.Threading.Mutex($false, "Local\FengChuanTray")
+$mutex = New-Object System.Threading.Mutex($false, "Local\FengChuanTray_$port")
 if (-not $mutex.WaitOne(0)) {
     exit 0
 }
