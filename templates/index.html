@@ -358,6 +358,17 @@
 
     function autoSize() { msg.style.height = 'auto'; msg.style.height = Math.min(msg.scrollHeight, 120) + 'px'; }
     msg.addEventListener('input', autoSize);
+    var coarsePointer = window.matchMedia('(pointer: coarse)');
+    function keepMobileKeyboard() {
+        if (!coarsePointer.matches || document.activeElement !== msg) return;
+        var start = msg.selectionStart;
+        var end = msg.selectionEnd;
+        msg.focus({ preventScroll: true });
+        msg.setSelectionRange(start, end);
+    }
+    sendBtn.addEventListener('pointerdown', function (e) {
+        e.preventDefault();
+    });
     var stickBottom = true;
     var renderingChat = false;
     function inBottomZone() { return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120; }
@@ -1098,6 +1109,7 @@
 
     document.getElementById('input-bar').addEventListener('submit', function (ev) {
         ev.preventDefault();
+        keepMobileKeyboard();
         sendBtn.disabled = true;
         var p;
         if (pendingFiles.length || pendingLabel) {
