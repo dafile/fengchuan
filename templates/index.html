@@ -280,7 +280,6 @@
     historyLoaderText.textContent = '加载更早消息…';
     historyLoader.appendChild(historyLoaderIcon);
     historyLoader.appendChild(historyLoaderText);
-    historyLoader.addEventListener('click', function () { loadOlder(); });
     chat.parentNode.insertBefore(historyLoader, chat);
 
     try { nickInput.value = localStorage.getItem('lc_nick') || ''; } catch (e) {}
@@ -404,6 +403,7 @@
     chat.addEventListener('scroll', function () {
         if (!renderingChat) stickBottom = inBottomZone();
         if (chat.scrollTop < 80) loadOlder();
+        updateHistoryLoader();
         updateScrollBottomButton();
     });
     function captureChatAnchor() {
@@ -738,12 +738,16 @@
         }
     }
 
+    function inHistoryLoadZone() {
+        return chat.scrollHeight <= chat.clientHeight + 20 || chat.scrollTop < 80;
+    }
+
     function updateHistoryLoader() {
-        var shouldShow = initialLoaded && !searchQuery && hasOlder;
+        var shouldShow = initialLoaded && !searchQuery && hasOlder && loadingOlder && inHistoryLoadZone();
         historyLoader.classList.toggle('hidden', !shouldShow);
         if (!shouldShow) return;
-        historyLoaderIcon.className = loadingOlder ? 'fas fa-circle-notch fa-spin mr-1.5' : 'fas fa-circle-notch mr-1.5';
-        historyLoaderText.textContent = loadingOlder ? '加载更早消息…' : '点击加载更早消息';
+        historyLoaderIcon.className = 'fas fa-circle-notch fa-spin mr-1.5';
+        historyLoaderText.textContent = '加载更早消息…';
     }
 
     function renderChat(list) {
@@ -862,6 +866,7 @@
         }).finally(function () {
             loadingOlder = false;
             updateHistoryLoader();
+            setTimeout(loadOlderIfNeeded, 120);
         });
     }
 
