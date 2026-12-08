@@ -440,6 +440,7 @@
         markSeg(serverDefaultTheme);
         refreshTheme();
         document.getElementById('ttl-input').value = settings.sessionTTL || '';
+        document.getElementById('history-days-input').value = settings.chatHistoryDays || 2;
     }).catch(function () {});
 
     document.getElementById('ttl-save').addEventListener('click', function () {
@@ -458,6 +459,25 @@
                 return;
             }
             document.getElementById('tip').textContent = '会话过期时间已保存（对新登录生效）';
+        }).catch(function () {});
+    });
+
+    document.getElementById('history-days-save').addEventListener('click', function () {
+        var value = parseInt(document.getElementById('history-days-input').value, 10);
+        if (!Number.isFinite(value) || value < 1 || value > 365) {
+            document.getElementById('tip').textContent = '聊天记录范围需为 1 到 365 天';
+            return;
+        }
+        guarded('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chatHistoryDays: value })
+        }).then(function (response) {
+            if (response.status === 400) {
+                document.getElementById('tip').textContent = '聊天记录范围需为 1 到 365 天';
+                return;
+            }
+            document.getElementById('tip').textContent = '聊天记录默认展示范围已保存';
         }).catch(function () {});
     });
 

@@ -325,7 +325,7 @@ var expirationTracker *ExpirationTracker
 var expirationOptions = []string{"Never", "1 hour", "4 hours", "1 day", "Custom"}
 
 // appVersion and changelogPath are shown in the header; keep in sync with CHANGELOG.md
-const appVersion = "v1.15.6"
+const appVersion = "v1.15.7"
 const changelogPath = "CHANGELOG.md"
 
 func initExpirationTracker() *ExpirationTracker {
@@ -503,20 +503,24 @@ func parseTTL(v string) (time.Duration, error) {
 }
 
 type serverSettings struct {
-	DefaultTheme string `json:"defaultTheme"`
-	SessionTTL   string `json:"sessionTTL"`
+	DefaultTheme    string `json:"defaultTheme"`
+	SessionTTL      string `json:"sessionTTL"`
+	ChatHistoryDays int    `json:"chatHistoryDays"`
 }
 
 var settingsMu sync.Mutex
 
 func loadSettings() serverSettings {
-	s := serverSettings{DefaultTheme: "auto"}
+	s := serverSettings{DefaultTheme: "auto", ChatHistoryDays: 2}
 	b, err := os.ReadFile(filepath.Join("data", "settings.json"))
 	if err == nil {
 		json.Unmarshal(b, &s)
 	}
 	if s.DefaultTheme != "light" && s.DefaultTheme != "dark" {
 		s.DefaultTheme = "auto"
+	}
+	if s.ChatHistoryDays < 1 || s.ChatHistoryDays > 365 {
+		s.ChatHistoryDays = 2
 	}
 	return s
 }
@@ -686,15 +690,28 @@ func notifyContentChange() {
 	}
 }
 
-func collectEntries() []Entry {
+func hydrateTextEntries(entries []Entry) []Entry {
+	hydrated := make([]Entry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Type == "text" {
+			data, err := os.ReadFile(filepath.Join("data", "text", entry.Filename))
+			if err != nil {
+				continue
+			}
+			entry.Content = string(data)
+		}
+		hydrated = append(hydrated, entry)
+	}
+	return hydrated
+}
+
+// collectEntryRefs builds the timeline without reading text bodies. Text content
+// is hydrated only for the page actually returned to the chat UI.
+func collectEntryRefs() []Entry {
 	entries := []Entry{}
 	textFiles, _ := os.ReadDir(filepath.Join("data", "text"))
 	for _, file := range textFiles {
 		if file.IsDir() || strings.HasSuffix(file.Name(), ".meta") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join("data", "text", file.Name()))
-		if err != nil {
 			continue
 		}
 		info, _ := file.Info()
@@ -709,7 +726,6 @@ func collectEntries() []Entry {
 		entries = append(entries, Entry{
 			ID:       "text/" + file.Name(),
 			Type:     "text",
-			Content:  string(data),
 			Filename: file.Name(),
 			Ts:       ts,
 			From:     meta.From,
@@ -761,9 +777,26 @@ func collectEntries() []Entry {
 		}
 	}
 	sort.SliceStable(entries, func(a, b int) bool {
-		return entries[a].Ts < entries[b].Ts
+		if entries[a].Ts != entries[b].Ts {
+			return entries[a].Ts < entries[b].Ts
+		}
+		return entries[a].ID < entries[b].ID
 	})
 	return entries
+}
+
+func collectEntries() []Entry {
+	return hydrateTextEntries(collectEntryRefs())
+}
+
+func entryBeforeCursor(entry Entry, ts int64, id string) bool {
+	return entry.Ts < ts || (entry.Ts == ts && entry.ID < id)
+}
+
+func chatHistoryWindowStart(days int) int64 {
+	now := time.Now()
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	return start.AddDate(0, 0, -(days - 1)).Unix()
 }
 
 func filterAdminEntries(entries []Entry, start, end int64, query, entryType string) []Entry {
@@ -1203,8 +1236,9 @@ func registerRoutes(routes *http.ServeMux) {
 		if r.Method == "POST" {
 			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			var payload struct {
-				DefaultTheme string `json:"defaultTheme"`
-				SessionTTL   string `json:"sessionTTL"`
+				DefaultTheme    string `json:"defaultTheme"`
+				SessionTTL      string `json:"sessionTTL"`
+				ChatHistoryDays *int   `json:"chatHistoryDays"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
@@ -1226,6 +1260,13 @@ func registerRoutes(routes *http.ServeMux) {
 				}
 				cur.SessionTTL = payload.SessionTTL
 				setAuthTTL(d)
+			}
+			if payload.ChatHistoryDays != nil {
+				if *payload.ChatHistoryDays < 1 || *payload.ChatHistoryDays > 365 {
+					http.Error(w, "invalid chatHistoryDays", http.StatusBadRequest)
+					return
+				}
+				cur.ChatHistoryDays = *payload.ChatHistoryDays
 			}
 			if err := saveSettings(cur); err != nil {
 				http.Error(w, "Failed to save settings", http.StatusInternalServerError)
@@ -1423,6 +1464,74 @@ func registerRoutes(routes *http.ServeMux) {
 			return
 		}
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+
+	routes.HandleFunc("/api/entries/paged", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		qs := r.URL.Query()
+		limit, _ := strconv.Atoi(qs.Get("limit"))
+		beforeTs, _ := strconv.ParseInt(qs.Get("beforeTs"), 10, 64)
+		beforeID := qs.Get("beforeID")
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+
+		refs := collectEntryRefs()
+		windowStart := chatHistoryWindowStart(loadSettings().ChatHistoryDays)
+		candidates := make([]Entry, 0, len(refs))
+		for _, entry := range refs {
+			if beforeTs > 0 {
+				if entryBeforeCursor(entry, beforeTs, beforeID) {
+					candidates = append(candidates, entry)
+				}
+			} else if entry.Ts >= windowStart {
+				candidates = append(candidates, entry)
+			}
+		}
+		var page []Entry
+		if len(candidates) > limit {
+			page = candidates[len(candidates)-limit:]
+		} else {
+			page = candidates
+		}
+
+		hasMore := false
+		oldestTs := int64(0)
+		oldestID := ""
+		if len(page) > 0 {
+			oldestTs = page[0].Ts
+			oldestID = page[0].ID
+			for _, entry := range refs {
+				if entryBeforeCursor(entry, oldestTs, oldestID) {
+					hasMore = true
+					break
+				}
+			}
+		} else if beforeTs == 0 {
+			for _, entry := range refs {
+				if entry.Ts < windowStart {
+					hasMore = true
+					oldestTs = windowStart
+					oldestID = ""
+					break
+				}
+			}
+		}
+
+		page = hydrateTextEntries(page)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"entries":    page,
+			"hasMore":    hasMore,
+			"oldestTs":   oldestTs,
+			"oldestID":   oldestID,
+			"limit":      limit,
+			"windowDays": loadSettings().ChatHistoryDays,
+		})
 	})
 
 	routes.HandleFunc("/api/entries", func(w http.ResponseWriter, r *http.Request) {

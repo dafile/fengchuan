@@ -477,6 +477,140 @@ func TestAdminEntriesPaginationFiltersAndDelete(t *testing.T) {
 	}
 }
 
+func TestChatHistoryDaysSetting(t *testing.T) {
+	app := authMiddleware(newTestApp(t))
+	cookie := loginCookie(t, app)
+
+	if got := loadSettings().ChatHistoryDays; got != 2 {
+		t.Fatalf("default chatHistoryDays = %d, want 2", got)
+	}
+	payload, _ := json.Marshal(map[string]int{"chatHistoryDays": 7})
+	res := doRequest(t, app, http.MethodPost, "/api/settings", bytes.NewReader(payload), map[string]string{
+		"Content-Type": "application/json",
+		"Cookie":       cookie.String(),
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("settings save status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if got := loadSettings().ChatHistoryDays; got != 7 {
+		t.Fatalf("saved chatHistoryDays = %d, want 7", got)
+	}
+
+	payload, _ = json.Marshal(map[string]int{"chatHistoryDays": 366})
+	res = doRequest(t, app, http.MethodPost, "/api/settings", bytes.NewReader(payload), map[string]string{
+		"Content-Type": "application/json",
+		"Cookie":       cookie.String(),
+	})
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid chatHistoryDays status = %d", res.Code)
+	}
+}
+
+func TestPagedEntriesUsesCursorAndHydratesPage(t *testing.T) {
+	app := authMiddleware(newTestApp(t))
+	cookie := loginCookie(t, app)
+	base := chatHistoryWindowStart(loadSettings().ChatHistoryDays)
+	names := make([]string, 5)
+	for i := 0; i < len(names); i++ {
+		name := fmt.Sprintf("page-%02d", i)
+		names[i] = name
+		if err := os.WriteFile(filepath.Join("data", "text", name), []byte("body-"+name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := json.Marshal(fileMeta{Ts: base + int64(i)*10, From: "tester", Sender: "192.0.2.10"})
+		if err := os.WriteFile(filepath.Join("data", "text", name+".meta"), meta, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type pagedResponse struct {
+		Entries    []Entry `json:"entries"`
+		HasMore    bool    `json:"hasMore"`
+		OldestTs   int64   `json:"oldestTs"`
+		OldestID   string  `json:"oldestID"`
+		Limit      int     `json:"limit"`
+		WindowDays int     `json:"windowDays"`
+	}
+	var first pagedResponse
+	res := doRequest(t, app, http.MethodGet, "/api/entries/paged?limit=2", nil, map[string]string{"Cookie": cookie.String()})
+	if res.Code != http.StatusOK {
+		t.Fatalf("first page status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Entries) != 2 || first.Entries[0].ID != "text/page-03" || first.Entries[1].ID != "text/page-04" {
+		t.Fatalf("unexpected first page: %+v", first.Entries)
+	}
+	if !first.HasMore || first.OldestID != "text/page-03" {
+		t.Fatalf("first cursor = %v, hasMore = %v", first.OldestID, first.HasMore)
+	}
+	if first.Entries[0].Content != "body-page-03" {
+		t.Fatalf("page text not hydrated: %+v", first.Entries[0])
+	}
+
+	target := fmt.Sprintf("/api/entries/paged?limit=3&beforeTs=%d&beforeID=%s", first.OldestTs, first.OldestID)
+	var older pagedResponse
+	res = doRequest(t, app, http.MethodGet, target, nil, map[string]string{"Cookie": cookie.String()})
+	if res.Code != http.StatusOK {
+		t.Fatalf("older page status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &older); err != nil {
+		t.Fatal(err)
+	}
+	if len(older.Entries) != 3 || older.Entries[0].ID != "text/page-00" || older.Entries[2].ID != "text/page-02" {
+		t.Fatalf("unexpected older page: %+v", older.Entries)
+	}
+	if older.HasMore {
+		t.Fatal("older page unexpectedly has more records")
+	}
+}
+
+func TestPagedEntriesLoadsOlderWhenWindowIsEmpty(t *testing.T) {
+	app := authMiddleware(newTestApp(t))
+	cookie := loginCookie(t, app)
+	windowStart := chatHistoryWindowStart(loadSettings().ChatHistoryDays)
+	name := "old-only"
+	if err := os.WriteFile(filepath.Join("data", "text", name), []byte("old body"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(fileMeta{Ts: windowStart - 10, From: "tester", Sender: "192.0.2.10"})
+	if err := os.WriteFile(filepath.Join("data", "text", name+".meta"), meta, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	type pagedResponse struct {
+		Entries  []Entry `json:"entries"`
+		HasMore  bool    `json:"hasMore"`
+		OldestTs int64   `json:"oldestTs"`
+		OldestID string  `json:"oldestID"`
+	}
+	var first pagedResponse
+	res := doRequest(t, app, http.MethodGet, "/api/entries/paged?limit=50", nil, map[string]string{"Cookie": cookie.String()})
+	if res.Code != http.StatusOK {
+		t.Fatalf("first page status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Entries) != 0 || !first.HasMore || first.OldestTs != windowStart || first.OldestID != "" {
+		t.Fatalf("unexpected empty-window first page: %+v", first)
+	}
+
+	target := fmt.Sprintf("/api/entries/paged?limit=50&beforeTs=%d", first.OldestTs)
+	var older pagedResponse
+	res = doRequest(t, app, http.MethodGet, target, nil, map[string]string{"Cookie": cookie.String()})
+	if res.Code != http.StatusOK {
+		t.Fatalf("older page status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &older); err != nil {
+		t.Fatal(err)
+	}
+	if len(older.Entries) != 1 || older.Entries[0].ID != "text/"+name || older.Entries[0].Content != "old body" || older.HasMore {
+		t.Fatalf("unexpected older page: %+v", older)
+	}
+}
+
 func mustReadDir(t *testing.T, dir string) []os.DirEntry {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

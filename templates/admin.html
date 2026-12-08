@@ -176,6 +176,12 @@
             <input id="ttl-input" type="text" placeholder="10m" class="bg-surface0 rounded-lg px-3 py-1.5 text-sm w-24 focus:outline-none focus:ring-1 focus:ring-mauve" />
             <button id="ttl-save" class="btn bg-surface1 text-text">保存</button>
         </div>
+        <div class="flex items-center gap-3 md:ml-8">
+            <span class="text-sm text-subtext0">聊天记录</span>
+            <input id="history-days-input" type="number" min="1" max="365" class="bg-surface0 rounded-lg px-3 py-1.5 text-sm w-20 focus:outline-none focus:ring-1 focus:ring-mauve" />
+            <span class="text-xs text-overlay1">天（1=今天，2=今天+昨天）</span>
+            <button id="history-days-save" class="btn bg-surface1 text-text">保存</button>
+        </div>
         <span class="text-xs text-overlay1 ml-auto" id="tip"></span>
     </section>
 

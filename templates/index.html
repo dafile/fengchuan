@@ -264,6 +264,24 @@
     var versionTag = document.getElementById('version-tag');
     var pendingFiles = [];
     var pendingLabel = '';
+    var chatEntries = [];
+    var initialLoaded = false;
+    var hasOlder = false;
+    var oldestCursorTs = 0;
+    var oldestCursorID = '';
+    var loadingOlder = false;
+    var loadAllSequence = 0;
+    var lastRenderSignature = null;
+    var historyLoader = document.createElement('div');
+    var historyLoaderIcon = document.createElement('i');
+    var historyLoaderText = document.createElement('span');
+    historyLoader.className = 'hidden flex-none flex justify-center py-3';
+    historyLoaderIcon.className = 'fas fa-circle-notch fa-spin mr-1.5';
+    historyLoaderText.textContent = '加载更早消息…';
+    historyLoader.appendChild(historyLoaderIcon);
+    historyLoader.appendChild(historyLoaderText);
+    historyLoader.addEventListener('click', function () { loadOlder(); });
+    chat.parentNode.insertBefore(historyLoader, chat);
 
     try { nickInput.value = localStorage.getItem('lc_nick') || ''; } catch (e) {}
     nickInput.addEventListener('input', function () {
@@ -385,6 +403,7 @@
     }
     chat.addEventListener('scroll', function () {
         if (!renderingChat) stickBottom = inBottomZone();
+        if (chat.scrollTop < 80) loadOlder();
         updateScrollBottomButton();
     });
     function captureChatAnchor() {
@@ -674,71 +693,212 @@
             col.appendChild(metaDiv(e));
         }
         wrap.appendChild(col);
-        chat.appendChild(wrap);
+        (arguments.length > 1 ? arguments[1] : chat).appendChild(wrap);
+        return wrap;
     }
 
-    var loadAllSequence = 0;
-    var lastRenderSignature = null;
-    function loadAll() {
+    function sortChatEntries(a, b) {
+        if (a.Ts !== b.Ts) return a.Ts - b.Ts;
+        return String(a.ID).localeCompare(String(b.ID));
+    }
+
+    function mergeChatEntries(existing, incoming) {
+        var map = {};
+        for (var i = 0; i < existing.length; i++) map[existing[i].ID] = existing[i];
+        for (var j = 0; j < incoming.length; j++) map[incoming[j].ID] = incoming[j];
+        var merged = Object.keys(map).map(function (id) { return map[id]; });
+        merged.sort(sortChatEntries);
+        return merged;
+    }
+
+    function updateOldestCursor() {
+        if (!chatEntries.length) {
+            oldestCursorTs = 0;
+            oldestCursorID = '';
+            return;
+        }
+        oldestCursorTs = chatEntries[0].Ts;
+        oldestCursorID = chatEntries[0].ID;
+    }
+
+    function registerTextEntries(list) {
+        var textIds = {};
+        var newestText = null;
+        for (var ti = 0; ti < list.length; ti++) {
+            if (list[ti].Type === 'text') {
+                textIds[list[ti].ID] = 1;
+                newestText = list[ti];
+            }
+        }
+        if (seenTextIds === null) {
+            seenTextIds = textIds;
+        } else {
+            if (newestText && !seenTextIds[newestText.ID]) { maybeAutoCopy(newestText); }
+            seenTextIds = textIds;
+        }
+    }
+
+    function updateHistoryLoader() {
+        var shouldShow = initialLoaded && !searchQuery && hasOlder;
+        historyLoader.classList.toggle('hidden', !shouldShow);
+        if (!shouldShow) return;
+        historyLoaderIcon.className = loadingOlder ? 'fas fa-circle-notch fa-spin mr-1.5' : 'fas fa-circle-notch mr-1.5';
+        historyLoaderText.textContent = loadingOlder ? '加载更早消息…' : '点击加载更早消息';
+    }
+
+    function renderChat(list) {
+        var q = searchQuery.toLowerCase();
+        var shown = list;
+        if (q) {
+            shown = list.filter(function (e) {
+                var hay = [e.Content || '', e.Filename || '', e.Sender || '', e.From || ''].join(' ');
+                return hay.toLowerCase().indexOf(q) !== -1;
+            });
+        }
+        var selectionKey = selectMode ? Object.keys(selected).sort().join(',') : 'browse';
+        var renderSignature = q + '\u0000' + selectionKey + '\u0000' + JSON.stringify(shown);
+        if (renderSignature === lastRenderSignature) return;
+        lastRenderSignature = renderSignature;
+        var wasAtBottom = stickBottom;
+        var anchor = wasAtBottom ? null : captureChatAnchor();
+        renderingChat = true;
+        chat.innerHTML = '';
+        if (!shown.length) {
+            var empty = document.createElement('div');
+            empty.className = 'text-center text-overlay1 text-sm mt-10';
+            empty.textContent = q ? '没有匹配的消息' : '还没有内容，发第一条消息吧';
+            chat.appendChild(empty);
+        } else {
+            var frag = document.createDocumentFragment();
+            shown.forEach(function (e) { addBubble(e, frag); });
+            chat.appendChild(frag);
+        }
+        renderingChat = false;
+        stickBottom = wasAtBottom;
+        if (q) {
+            document.getElementById('search-count').textContent = shown.length + ' 条匹配';
+            chat.scrollTop = 0;
+            stickBottom = false;
+        } else if (wasAtBottom) {
+            scrollBottom();
+        } else {
+            restoreChatAnchor(anchor);
+        }
+        updateBatchUI();
+        updateHistoryLoader();
+        setTimeout(sbarUpdate, 60);
+        updateScrollBottomButton();
+        setTimeout(loadOlderIfNeeded, 120);
+    }
+
+    function loadPagedEntries(url, requestSequence) {
+        return fetch(url).then(function (res) {
+            if (res.status === 401) { location.href = '/login'; throw new Error('401'); }
+            return res.json();
+        }).then(function (data) {
+            if (requestSequence !== loadAllSequence) return null;
+            return data;
+        });
+    }
+
+    function loadInitial() {
+        var requestSequence = ++loadAllSequence;
+        initialLoaded = false;
+        updateHistoryLoader();
+        return loadPagedEntries('/api/entries/paged?limit=50', requestSequence).then(function (data) {
+            if (!data) return;
+            chatEntries = data.entries || [];
+            hasOlder = !!data.hasMore;
+            initialLoaded = true;
+            if (chatEntries.length) {
+                updateOldestCursor();
+            } else {
+                oldestCursorTs = data.oldestTs || 0;
+                oldestCursorID = data.oldestID || "";
+            }
+            registerTextEntries(chatEntries);
+            lastRenderSignature = null;
+            renderChat(chatEntries);
+        }).catch(function (err) { console.error(err); initialLoaded = true; updateHistoryLoader(); });
+    }
+
+    function loadOlder() {
+        if (!initialLoaded || loadingOlder || searchQuery || !hasOlder || !oldestCursorTs) return Promise.resolve();
+        loadingOlder = true;
+        updateHistoryLoader();
+        var url = '/api/entries/paged?limit=50&beforeTs=' + encodeURIComponent(String(oldestCursorTs)) +
+            '&beforeID=' + encodeURIComponent(oldestCursorID);
+        return fetch(url).then(function (res) {
+            if (res.status === 401) { location.href = '/login'; throw new Error('401'); }
+            return res.json();
+        }).then(function (data) {
+            var page = data.entries || [];
+            var existing = {};
+            chatEntries.forEach(function (e) { existing[e.ID] = 1; });
+            var missing = page.filter(function (e) { return !existing[e.ID]; });
+            chatEntries = mergeChatEntries(chatEntries, page);
+            hasOlder = !!data.hasMore;
+            updateOldestCursor();
+            registerTextEntries(chatEntries);
+            if (!missing.length) {
+                lastRenderSignature = null;
+                renderChat(chatEntries);
+                return;
+            }
+            var anchor = stickBottom ? null : captureChatAnchor();
+            renderingChat = true;
+            var frag = document.createDocumentFragment();
+            missing.forEach(function (e) { addBubble(e, frag); });
+            chat.insertBefore(frag, chat.firstChild);
+            renderingChat = false;
+            lastRenderSignature = null;
+            restoreChatAnchor(anchor);
+            updateBatchUI();
+            updateHistoryLoader();
+            setTimeout(sbarUpdate, 60);
+            updateScrollBottomButton();
+        }).catch(function (err) {
+            console.error(err);
+        }).finally(function () {
+            loadingOlder = false;
+            updateHistoryLoader();
+        });
+    }
+
+    function loadOlderIfNeeded() {
+        if (searchQuery || !initialLoaded || loadingOlder || !hasOlder) return;
+        if (chat.scrollHeight <= chat.clientHeight + 20) loadOlder();
+    }
+
+    function loadSearch() {
         var requestSequence = ++loadAllSequence;
         return fetch('/api/entries').then(function (res) {
             if (res.status === 401) { location.href = '/login'; throw new Error('401'); }
             return res.json();
         }).then(function (list) {
             if (requestSequence !== loadAllSequence) return;
-            var textIds = {};
-            var newestText = null;
-            for (var ti = 0; ti < list.length; ti++) {
-                if (list[ti].Type === 'text') {
-                    textIds[list[ti].ID] = 1;
-                    newestText = list[ti];
-                }
-            }
-            if (seenTextIds === null) {
-                seenTextIds = textIds;
-            } else {
-                if (newestText && !seenTextIds[newestText.ID]) { maybeAutoCopy(newestText); }
-                seenTextIds = textIds;
-            }
-            var q = searchQuery.toLowerCase();
-            var shown = list;
-            if (q) {
-                shown = list.filter(function (e) {
-                    var hay = [e.Content || '', e.Filename || '', e.Sender || '', e.From || ''].join(' ');
-                    return hay.toLowerCase().indexOf(q) !== -1;
-                });
-            }
-            var selectionKey = selectMode ? Object.keys(selected).sort().join(',') : 'browse';
-            var renderSignature = q + '\u0000' + selectionKey + '\u0000' + JSON.stringify(shown);
-            if (renderSignature === lastRenderSignature) return;
-            lastRenderSignature = renderSignature;
-            var wasAtBottom = stickBottom;
-            var anchor = wasAtBottom ? null : captureChatAnchor();
-            renderingChat = true;
-            chat.innerHTML = '';
-            if (!shown.length) {
-                var empty = document.createElement('div');
-                empty.className = 'text-center text-overlay1 text-sm mt-10';
-                empty.textContent = q ? '没有匹配的消息' : '还没有内容，发第一条消息吧';
-                chat.appendChild(empty);
-            } else {
-                shown.forEach(addBubble);
-            }
-            renderingChat = false;
-            stickBottom = wasAtBottom;
-            if (q) {
-                document.getElementById('search-count').textContent = shown.length + ' 条匹配';
-                chat.scrollTop = 0;
-                stickBottom = false;
-            } else if (wasAtBottom) {
-                scrollBottom();
-            } else {
-                restoreChatAnchor(anchor);
-            }
-            updateBatchUI();
-            setTimeout(sbarUpdate, 60);
-            updateScrollBottomButton();
+            registerTextEntries(list);
+            renderChat(list);
         }).catch(function (err) { console.error(err); });
+    }
+
+    function refreshLatest() {
+        var requestSequence = ++loadAllSequence;
+        return loadPagedEntries('/api/entries/paged?limit=50', requestSequence).then(function (data) {
+            if (!data) return;
+            chatEntries = mergeChatEntries(chatEntries, data.entries || []);
+            hasOlder = !!data.hasMore;
+            updateOldestCursor();
+            registerTextEntries(chatEntries);
+            lastRenderSignature = null;
+            renderChat(chatEntries);
+        }).catch(function (err) { console.error(err); });
+    }
+
+    function loadAll() {
+        if (searchQuery) return loadSearch();
+        if (!initialLoaded) return loadInitial();
+        return refreshLatest();
     }
 
     var lightbox = document.getElementById('lightbox');
